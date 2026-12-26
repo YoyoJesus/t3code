@@ -1172,12 +1172,11 @@ export const layer: Layer.Layer<
       const deliveredAttemptIds = new Set(
         projection.providerTurns.filter(isDeliveredProviderTurn).map((turn) => turn.runAttemptId),
       );
-      // Any leading slash counts: the provider may no longer list the grouped command that ran.
-      const maybeCommandMessageIds = new Set(
-        projection.messages
-          .filter((candidate) => leadingSlashName(candidate) !== undefined)
-          .map((candidate) => candidate.id),
+      const slashCommandMessageIds = new Set(
+        projection.messages.filter(isSlashCommandMessage).map((candidate) => candidate.id),
       );
+      const ranAsCommand = (source: typeof run) =>
+        source.ranListedCommand === true || slashCommandMessageIds.has(source.userMessageId);
       let deliveredRuns: ReadonlySet<RunId> | undefined;
       const deliveredRunIds = () =>
         (deliveredRuns ??= new Set(
@@ -1226,9 +1225,7 @@ export const layer: Layer.Layer<
       const deferredRewoundHandoff =
         isRewoundBoundaryHandoff &&
         firstHandoff.delivery === undefined &&
-        keptAcceptedAfterFirstHandoff.every((source) =>
-          maybeCommandMessageIds.has(source.userMessageId),
-        )
+        keptAcceptedAfterFirstHandoff.every((source) => ranAsCommand(source))
           ? firstHandoff
           : undefined;
       const isPendingForRun = (handoff: OrchestrationV2ContextHandoff, anyProviderThread = false) =>
@@ -1258,7 +1255,7 @@ export const layer: Layer.Layer<
                   (source.status === "completed" &&
                     handoff.delivery === undefined &&
                     // Slash command turns defer history to the next turn.
-                    maybeCommandMessageIds.has(source.userMessageId))),
+                    ranAsCommand(source))),
             )));
       const isSideChatHandoff = (handoff: OrchestrationV2ContextHandoff) =>
         projection.thread.lineage.sideChat === true &&
@@ -1969,35 +1966,19 @@ export const layer: Layer.Layer<
         yield* baseline;
         return CUT_TURN_SETTLED;
       }
-      const providers = Option.isNone(providerRegistry)
-        ? []
-        : yield* providerRegistry.value.getProviders;
-      const listsCommand = (
-        instanceId: typeof run.providerInstanceId,
-        candidate: typeof message | undefined,
-      ) => {
-        const name = candidate && leadingSlashName(candidate);
-        const provider = providers.find((other) => other.instanceId === instanceId);
-        const commands =
-          provider?.workspaceSnapshots?.find(
-            (snapshot) => snapshot.cwd === resolvedRuntimePolicy.cwd,
-          )?.slashCommands ?? provider?.slashCommands;
-        return name !== undefined && commands?.some((command) => command.name === name) === true;
-      };
+      const provider = Option.isNone(providerRegistry)
+        ? undefined
+        : (yield* providerRegistry.value.getProviders).find(
+            (candidate) => candidate.instanceId === run.providerInstanceId,
+          );
+      const workspaceCommands = provider?.workspaceSnapshots?.find(
+        (snapshot) => snapshot.cwd === resolvedRuntimePolicy.cwd,
+      )?.slashCommands;
+      const commandNames = new Set(
+        (workspaceCommands ?? provider?.slashCommands ?? []).map((command) => command.name),
+      );
       const isCommandMessage = (candidate: typeof message) =>
-        isSlashCommandMessage(candidate) || listsCommand(run.providerInstanceId, candidate);
-      const contextRunIds = new Set(
-        projection.contextHandoffs.flatMap(({ delivery }) =>
-          delivery?.runId === undefined || delivery.status === "pending" ? [] : [delivery.runId],
-        ),
-      );
-      const plainCommandMessageIds = new Set(
-        projection.messages.filter(isSlashCommandMessage).map((candidate) => candidate.id),
-      );
-      // The list may have changed since a run, so its own delivery record tells a grouped command from a path.
-      const ranAsCommand = (source: typeof run) =>
-        plainCommandMessageIds.has(source.userMessageId) ||
-        (maybeCommandMessageIds.has(source.userMessageId) && !contextRunIds.has(source.id));
+        isSlashCommandMessage(candidate) || commandNames.has(leadingSlashName(candidate) ?? "");
       const preparedCompaction =
         session.applyPreparedCompaction === undefined ||
         cutTurn !== undefined ||
@@ -2191,9 +2172,11 @@ export const layer: Layer.Layer<
       );
       let compactionMessageIdSet: ReadonlySet<string> | undefined;
       const compactionMessageIds = () =>
-        (compactionMessageIdSet ??= new Set(
-          projection.messages.filter(isCommandMessage).map((candidate) => candidate.id),
-        ));
+        (compactionMessageIdSet ??= new Set([
+          ...slashCommandMessageIds,
+          ...projection.runs.filter(ranAsCommand).map((source) => source.userMessageId),
+          ...(isCommandMessage(message) ? [message.id] : []),
+        ]));
       const restartCancelledWork = pendingRestartCancelledBackgroundWork({
         runs: projection.runs,
         providerTurns: projection.providerTurns,
@@ -3240,20 +3223,7 @@ export const layer: Layer.Layer<
           const lastAnswered = Math.max(
             0,
             ...covered
-              .filter(
-                (source) =>
-                  source.status === "completed" &&
-                  // Another provider may have owed nothing, so there a grouped name must also be listed.
-                  !(
-                    ranAsCommand(source) &&
-                    (source.providerThreadId === providerThread.id ||
-                      plainCommandMessageIds.has(source.userMessageId) ||
-                      listsCommand(
-                        source.providerInstanceId,
-                        projection.messages.find(({ id }) => id === source.userMessageId),
-                      ))
-                  ),
-              )
+              .filter((source) => source.status === "completed" && !ranAsCommand(source))
               .map((source) => source.ordinal),
           );
           return covered
@@ -3344,7 +3314,10 @@ export const layer: Layer.Layer<
         updatedAt: now,
       };
       const runningRun: OrchestrationV2Run = {
-        ...run,
+        ...Struct.omit(run, ["ranListedCommand"]),
+        ...(slashCommand && !isSlashCommandMessage(providerMessage)
+          ? { ranListedCommand: true as const }
+          : {}),
         ...(rewoundHandoff === undefined ? {} : { contextHandoffId: rewoundHandoff.id }),
         status: "running",
         startedAt: run.startedAt ?? now,

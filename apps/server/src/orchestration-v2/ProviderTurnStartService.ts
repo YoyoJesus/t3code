@@ -97,6 +97,7 @@ import {
 import {
   deliverContextHandoffs,
   isSlashCommandMessage,
+  leadingSlashName,
   scheduledResponseContext,
   withInlineContext,
 } from "./ContextHandoffDelivery.ts";
@@ -1171,8 +1172,11 @@ export const layer: Layer.Layer<
       const deliveredAttemptIds = new Set(
         projection.providerTurns.filter(isDeliveredProviderTurn).map((turn) => turn.runAttemptId),
       );
-      const slashCommandMessageIds = new Set(
-        projection.messages.filter(isSlashCommandMessage).map((candidate) => candidate.id),
+      // Any leading slash counts: the provider may no longer list the grouped command that ran.
+      const maybeCommandMessageIds = new Set(
+        projection.messages
+          .filter((candidate) => leadingSlashName(candidate) !== undefined)
+          .map((candidate) => candidate.id),
       );
       let deliveredRuns: ReadonlySet<RunId> | undefined;
       const deliveredRunIds = () =>
@@ -1223,7 +1227,7 @@ export const layer: Layer.Layer<
         isRewoundBoundaryHandoff &&
         firstHandoff.delivery === undefined &&
         keptAcceptedAfterFirstHandoff.every((source) =>
-          slashCommandMessageIds.has(source.userMessageId),
+          maybeCommandMessageIds.has(source.userMessageId),
         )
           ? firstHandoff
           : undefined;
@@ -1254,7 +1258,7 @@ export const layer: Layer.Layer<
                   (source.status === "completed" &&
                     handoff.delivery === undefined &&
                     // Slash command turns defer history to the next turn.
-                    slashCommandMessageIds.has(source.userMessageId))),
+                    maybeCommandMessageIds.has(source.userMessageId))),
             )));
       const isSideChatHandoff = (handoff: OrchestrationV2ContextHandoff) =>
         projection.thread.lineage.sideChat === true &&
@@ -1965,6 +1969,19 @@ export const layer: Layer.Layer<
         yield* baseline;
         return CUT_TURN_SETTLED;
       }
+      const provider = Option.isNone(providerRegistry)
+        ? undefined
+        : (yield* providerRegistry.value.getProviders).find(
+            (candidate) => candidate.instanceId === run.providerInstanceId,
+          );
+      const workspaceCommands = provider?.workspaceSnapshots?.find(
+        (snapshot) => snapshot.cwd === resolvedRuntimePolicy.cwd,
+      )?.slashCommands;
+      const commandNames = new Set(
+        (workspaceCommands ?? provider?.slashCommands ?? []).map((command) => command.name),
+      );
+      const isCommandMessage = (candidate: typeof message) =>
+        isSlashCommandMessage(candidate) || commandNames.has(leadingSlashName(candidate) ?? "");
       const preparedCompaction =
         session.applyPreparedCompaction === undefined ||
         cutTurn !== undefined ||
@@ -1996,7 +2013,7 @@ export const layer: Layer.Layer<
           ),
           message: isCompactionCommandMessage(providerMessage)
             ? "compaction"
-            : isSlashCommandMessage(providerMessage)
+            : isCommandMessage(providerMessage)
               ? "other_slash"
               : "normal",
           run,
@@ -2029,7 +2046,7 @@ export const layer: Layer.Layer<
       });
       let effectiveHandoffs = handoffs;
       let resumeFellBack = false;
-      const slashCommand = isSlashCommandMessage(providerMessage);
+      const slashCommand = isCommandMessage(providerMessage);
       const goalDriver =
         session.driver === "codex" ||
         session.driver === "claudeAgent" ||
@@ -2088,7 +2105,7 @@ export const layer: Layer.Layer<
         reply.scheduledTaskId === undefined &&
         reply.notification === undefined &&
         !reply.context?.records.some((record) => record.kind === "response") &&
-        !isSlashCommandMessage(reply);
+        !isCommandMessage(reply);
       let scheduledContext = "";
       // An answered question continued a scheduled session, whose reply the conversation never saw.
       const continuedScheduledSession = (continued: typeof run) => {
@@ -2159,7 +2176,7 @@ export const layer: Layer.Layer<
       let compactionMessageIdSet: ReadonlySet<string> | undefined;
       const compactionMessageIds = () =>
         (compactionMessageIdSet ??= new Set(
-          projection.messages.filter(isSlashCommandMessage).map((candidate) => candidate.id),
+          projection.messages.filter(isCommandMessage).map((candidate) => candidate.id),
         ));
       const restartCancelledWork = pendingRestartCancelledBackgroundWork({
         runs: projection.runs,
@@ -2441,7 +2458,7 @@ export const layer: Layer.Layer<
             const source = runsById.get(attempt.runId);
             if (source === undefined) continue;
             const message = messagesById.get(source.userMessageId);
-            if (message !== undefined && isSlashCommandMessage(message)) continue;
+            if (message !== undefined && isCommandMessage(message)) continue;
             lastPromptOrdinal = Math.max(lastPromptOrdinal, source.ordinal);
           }
           const attachments = missedHistory.flatMap((item) =>
@@ -3212,7 +3229,7 @@ export const layer: Layer.Layer<
               .filter(
                 (source) =>
                   source.status === "completed" &&
-                  !slashCommandMessageIds.has(source.userMessageId),
+                  !compactionMessageIds().has(source.userMessageId),
               )
               .map((source) => source.ordinal),
           );
